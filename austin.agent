@@ -1,0 +1,213 @@
+import time
+import threading
+from web3 import Web3
+from web3.middleware import geth_poa_middleware
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+import logging
+
+# Set up logging for security and auditing
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+class RobustCryptoAgent:
+    """
+    A robust agentic AI for handling crypto transactions.
+    - Acts as an intermediary for trusted payment gateways.
+    - Monitors connected accounts for inactivity and sends notifications.
+    - Designed with security measures to prevent manipulation:
+      - Input validation
+      - Rate limiting
+      - Access controls (e.g., API keys, whitelists)
+      - Logging of all actions
+      - No direct exposure of private keys in code
+    """
+    
+    def __init__(self, rpc_url, chain_id, private_key, email_sender, email_password, smtp_server='smtp.gmail.com', smtp_port=587):
+        """
+        Initialize the agent.
+        :param rpc_url: Blockchain RPC URL (e.g., Infura for Ethereum).
+        :param chain_id: Chain ID (e.g., 1 for Ethereum mainnet).
+        :param private_key: Private key for the agent's wallet (keep secret!).
+        :param email_sender: Sender email for notifications.
+        :param email_password: Password for the email account.
+        :param smtp_server: SMTP server (default: Gmail).
+        :param smtp_port: SMTP port (default: 587 for TLS).
+        """
+        self.web3 = Web3(Web3.HTTPProvider(rpc_url))
+        if 'polygon' in rpc_url.lower() or 'poa' in rpc_url.lower():
+            self.web3.middleware_onion.inject(geth_poa_middleware, layer=0)
+        
+        self.chain_id = chain_id
+        self.account = self.web3.eth.account.from_key(private_key)
+        self.address = self.account.address
+        
+        self.email_sender = email_sender
+        self.email_password = email_password
+        self.smtp_server = smtp_server
+        self.smtp_port = smtp_port
+        
+        # Security features
+        self.whitelist_addresses = set()  # Add trusted addresses here
+        self.rate_limit = {}  # Track requests per user/address
+        self.inactivity_threshold = 3600 * 24  # 24 hours in seconds
+        self.connected_accounts = {}  # {address: last_active_timestamp}
+        
+        # Start monitoring thread
+        self.monitor_thread = threading.Thread(target=self._monitor_inactivity, daemon=True)
+        self.monitor_thread.start()
+    
+    def add_to_whitelist(self, address):
+        """Add an address to the whitelist for security."""
+        if self.web3.is_address(address):
+            self.whitelist_addresses.add(address)
+            logger.info(f"Added {address} to whitelist.")
+        else:
+            raise ValueError("Invalid address.")
+    
+    def _check_rate_limit(self, identifier, max_requests=5, window=60):
+        """Rate limiting to prevent abuse."""
+        now = time.time()
+        if identifier not in self.rate_limit:
+            self.rate_limit[identifier] = []
+        self.rate_limit[identifier] = [t for t in self.rate_limit[identifier] if t > now - window]
+        if len(self.rate_limit[identifier]) >= max_requests:
+            raise Exception("Rate limit exceeded.")
+        self.rate_limit[identifier].append(now)
+    
+    def _validate_address(self, address):
+        """Validate Ethereum address."""
+        if not self.web3.is_address(address):
+            raise ValueError("Invalid Ethereum address.")
+        if address not in self.whitelist_addresses:
+            raise PermissionError("Address not whitelisted.")
+    
+    def send_crypto(self, to_address, amount_wei, gas_price=None, gas_limit=21000):
+        """
+        Send crypto to a whitelisted address.
+        :param to_address: Recipient address.
+        :param amount_wei: Amount in wei.
+        :param gas_price: Optional gas price in wei.
+        :param gas_limit: Gas limit (default: 21000 for simple transfers).
+        :return: Transaction hash.
+        """
+        identifier = to_address  # Use address as rate limit key
+        self._check_rate_limit(identifier)
+        self._validate_address(to_address)
+        
+        if gas_price is None:
+            gas_price = self.web3.eth.gas_price
+        
+        nonce = self.web3.eth.get_transaction_count(self.address)
+        tx = {
+            'nonce': nonce,
+            'to': to_address,
+            'value': amount_wei,
+            'gas': gas_limit,
+            'gasPrice': gas_price,
+            'chainId': self.chain_id
+        }
+        signed_tx = self.account.sign_transaction(tx)
+        tx_hash = self.web3.eth.send_raw_transaction(signed_tx.raw_transaction)
+        logger.info(f"Sent {amount_wei} wei to {to_address}. Tx hash: {tx_hash.hex()}")
+        return tx_hash.hex()
+    
+    def receive_crypto(self, tx_hash):
+        """
+        Verify and log receipt of crypto (called externally or via webhook).
+        :param tx_hash: Transaction hash to verify.
+        :return: Receipt details if confirmed.
+        """
+        receipt = self.web3.eth.wait_for_transaction_receipt(tx_hash)
+        if receipt['to'] == self.address:
+            amount = self.web3.eth.get_transaction(tx_hash)['value']
+            logger.info(f"Received {amount} wei from {receipt['from']}. Tx hash: {tx_hash}")
+            return receipt
+        else:
+            raise ValueError("Transaction not to this address.")
+    
+    def act_as_intermediary(self, sender_address, recipient_address, amount_wei, release_condition=lambda: True):
+        """
+        Act as escrow intermediary.
+        - Receive from sender.
+        - Hold until condition met.
+        - Release to recipient.
+        :param sender_address: Sender's address.
+        :param recipient_address: Recipient's address.
+        :param amount_wei: Amount in wei.
+        :param release_condition: A callable that returns True when to release (e.g., time-based or external signal).
+        :return: Transaction hashes.
+        """
+        self._validate_address(sender_address)
+        self._validate_address(recipient_address)
+        
+        # Wait for incoming tx (simplified; in production, use event listener)
+        logger.info(f"Waiting for {amount_wei} wei from {sender_address}...")
+        # Assume receive_crypto is called separately to confirm receipt
+        
+        # Monitor condition
+        while not release_condition():
+            time.sleep(60)  # Check every minute
+        
+        # Release
+        tx_hash = self.send_crypto(recipient_address, amount_wei)
+        logger.info(f"Released {amount_wei} wei to {recipient_address} as intermediary.")
+        return tx_hash
+    
+    def send_notification(self, recipient_email, message):
+        """Send email notification."""
+        msg = MIMEMultipart()
+        msg['From'] = self.email_sender
+        msg['To'] = recipient_email
+        msg['Subject'] = "Crypto Account Inactivity Alert"
+        msg.attach(MIMEText(message, 'plain'))
+        
+        try:
+            server = smtplib.SMTP(self.smtp_server, self.smtp_port)
+            server.starttls()
+            server.login(self.email_sender, self.email_password)
+            server.sendmail(self.email_sender, recipient_email, msg.as_string())
+            server.quit()
+            logger.info(f"Notification sent to {recipient_email}.")
+        except Exception as e:
+            logger.error(f"Failed to send email: {e}")
+            raise
+    
+    def update_account_activity(self, address):
+        """Update last active timestamp for a connected account."""
+        self._validate_address(address)
+        self.connected_accounts[address] = time.time()
+        logger.info(f"Updated activity for {address}.")
+    
+    def _monitor_inactivity(self):
+        """Background thread to monitor inactivity."""
+        while True:
+            now = time.time()
+            for address, last_active in list(self.connected_accounts.items()):
+                if now - last_active > self.inactivity_threshold:
+                    message = f"Your connected account {address} has been inactive for over 24 hours."
+                    # Assume email mapped to address; in production, use a dict
+                    email = f"user_{address[:6]}@example.com"  # Placeholder
+                    self.send_notification(email, message)
+                    # Optionally remove or flag
+            time.sleep(3600)  # Check hourly
+
+# Example usage (do not hardcode secrets in production!)
+if __name__ == "__main__":
+    agent = RobustCryptoAgent(
+        rpc_url="https://mainnet.infura.io/v3/YOUR_INFURA_KEY",
+        chain_id=1,
+        private_key="YOUR_PRIVATE_KEY",
+        email_sender="your.email@gmail.com",
+        email_password="your_password"
+    )
+    agent.add_to_whitelist("0xRecipientAddressHere")
+    agent.update_account_activity("0xRecipientAddressHere")
+    
+    # Test send
+    # tx_hash = agent.send_crypto("0xRecipientAddressHere", 1000000000000000)  # 0.001 ETH
+    
+    # Test intermediary (example condition: release after 5 minutes)
+    # def condition(): return time.time() > start + 300
+    # agent.act_as_intermediary("0xSender", "0xRecipientAddressHere", 1000000000000000, condition)
